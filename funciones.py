@@ -1,78 +1,83 @@
-import numpy as np
-import networkx as nx
+"""
+Módulo de funciones técnicas para el simulador de drones.
+Contiene la lógica de procesamiento de imágenes, cálculo de rutas y generación de gráficos/animaciones.
+"""
+
+# Librerías de terceros
 import matplotlib.pyplot as plt
+import networkx as nx
+import numpy as np
 from matplotlib.animation import FuncAnimation, PillowWriter
 
+# Librerías de terceros con carga condicional
 try:
     import rasterio
     from rasterio.transform import from_bounds
     from rasterio.warp import Resampling, reproject, transform as rio_transform
 except ImportError:
     rasterio = None
-
 try:
     from scipy.interpolate import splev, splprep
 except ImportError:
     splprep = None
+    splev = None
 
-# Importamos las constantes que hemos definido en tu panel de control (config.py)
+# Importaciones locales
 from config import (
-    OUTPUT_DIR, NX_CELLS, NY_CELLS, CONNECTIVITY, 
-    POP_THRESHOLD, ELEV_PENALTY, CLIMB_PENALTY, SAVE_ANIMATIONS
+    OUTPUT_DIR, CONNECTIVITY, NX_CELLS, NY_CELLS, CLIMB_PENALTY,
+    ELEV_PENALTY, POP_THRESHOLD, WIND_FORCE, SAVE_ANIMATIONS
 )
 
-# Constante de fuerza del viento
-A = 3.0
 
 # =====================================================================
-# FUNCIONES MATEMÁTICAS Y DE COSTES (VIENTO Y DISTANCIA)
+# FUNCIONES MATEMÁTICAS Y DE COSTES
 # =====================================================================
 
-def _sqdist(a, b):
-    """Calcula la distancia euclídea al cuadrado entre dos puntos 2D."""
-    return (a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2
+def _sqdist(a, bounds):
+    """Calcula la distancia euclídea al cuadrado entre dos puntos."""
+    return (a[0] - bounds[0]) ** 2 + (a[1] - bounds[1]) ** 2
 
-def wind_field(i, j, nx_cells, ny_cells):
-    """Genera un campo de viento en espiral. Devuelve el vector (wx, wy)."""
-    cx, cy = nx_cells / 2.0, ny_cells / 2.0
+def calculate_wind_field(i, j, nx, ny):
+    """Simula un campo de viento en espiral y devuelve los componentes (wx, wy) para una celda dada."""
+    cx, cy = nx / 2.0, ny / 2.0
     dx, dy = i - cx, j - cy
 
-    tx, ty = -dy, dx
-    rx, ry = -dx, -dy
-
-    wx = 0.8 * tx + 0.2 * rx
-    wy = 0.8 * ty + 0.2 * ry
+    wx = 0.8 * (-dy) + 0.2 * (-dx)
+    wy = 0.8 * dx + 0.2 * (-dy)
 
     norm = np.hypot(wx, wy)
     if norm > 1e-5:
-        wx = (wx / norm) * A
-        wy = (wy / norm) * A
+        wx = (wx / norm) * WIND_FORCE
+        wy = (wy / norm) * WIND_FORCE
 
     return np.array([wx, wy])
 
-def weight_func(u, v, nx_cells, ny_cells):
-    """
-    Calcula el coste de cruzar de u a v. 
-    Avanzar contra el viento aumenta el coste, avanzar a favor lo reduce.
-    """
+def get_wind_cost(u, v, nx, ny):
+    """Calcula el coste energético adicional debido al viento.
+    Avanzar contra el viento aumenta el coste, avanzar a favor lo reduce."""
     u_arr = np.array(u)
     v_arr = np.array(v)
     direction = v_arr - u_arr
     direction = direction / np.linalg.norm(direction)
 
-    w = wind_field(u_arr[0], u_arr[1], nx_cells, ny_cells)
+    w = calculate_wind_field(u_arr[0], u_arr[1], nx, ny)
     wind_along_path = np.dot(w, direction)
     base_cost = np.linalg.norm(v_arr - u_arr)
     return base_cost * np.exp(-0.5 * wind_along_path)
+
 
 # =====================================================================
 # FUNCIONES GEOESPACIALES (RASTERIO)
 # =====================================================================
 
 def load_raster_as_grid(path, width, height, fallback_crs=None):
-    """Carga un archivo .tif y lo ajusta a la resolución del mapa."""
+    """Carga un TIF, lo redimensiona y asegura que tenga un sistema de coordenadas."""
+    if rasterio is None:
+        raise ImportError("Se requiere 'rasterio' para procesar mapas TIF.")
+    
     with rasterio.open(path) as ds:
         arr, transform, crs = ds.read(1), ds.transform, ds.crs
+
         if crs is None and fallback_crs is not None:
             crs = fallback_crs
             print(f"Aviso: {path} sin CRS; usando respaldo {crs}")
@@ -84,31 +89,43 @@ def load_raster_as_grid(path, width, height, fallback_crs=None):
         needs_reproject = crs_str is not None and crs_str != dst_crs
 
         if needs_resize or needs_reproject:
-            b = rio_transform(crs, dst_crs, [ds.bounds.left, ds.bounds.right], [ds.bounds.bottom, ds.bounds.top])
+            # Calculamos los nuevos límites en el sistema destino
+            bounds = rio_transform(
+                crs, dst_crs,
+                [ds.bounds.left, ds.bounds.right],
+                [ds.bounds.bottom, ds.bounds.top]
+            )
+
             dst = np.zeros((height, width), dtype=arr.dtype)
-            dst_transform = from_bounds(b[0][0], b[1][0], b[0][1], b[1][1], width, height)
+            dst_transform = from_bounds(
+                bounds[0][0], bounds[1][0],
+                bounds[0][1], bounds[1][1],
+                width, height
+            )
             
             reproject(
-                arr, dst, src_transform=transform, src_crs=crs,
-                dst_transform=dst_transform, dst_crs=dst_crs, resampling=Resampling.nearest,
+                arr, dst,
+                src_transform=transform, src_crs=crs,
+                dst_transform=dst_transform, dst_crs=dst_crs,
+                resampling=Resampling.nearest,
             )
             arr, transform, crs = dst, dst_transform, dst_crs
-
         if crs is None:
             crs = dst_crs
         return arr, transform, crs
 
-def raster_latlon_to_grid(lat, lon, transform, crs, ny_cells):
-    """Convierte Coordenadas Reales (Lat/Lon) a Coordenadas de Matriz (x, y)."""
+def latlon_to_grid(lat, lon, transform, crs, ny):
+    """Convierte coordenadas GPS a índices de la cuadrícula (col, fila)."""
     crs_str = crs if isinstance(crs, str) else (crs.to_string() if crs is not None else "EPSG:4326")
     if crs_str != "EPSG:4326":
         r = rio_transform("EPSG:4326", crs, [lon], [lat])
         lon, lat = r[0][0], r[1][0]
     col, row = (~transform) * (lon, lat)
-    return int(round(col)), int(round(ny_cells - 1 - row))
+    return int(round(col)), int(round(ny - 1 - row))
+
 
 # =====================================================================
-# GRAFOS Y ENRUTAMIENTO (NETWORKX)
+# GRAFOS Y ENRUTAMIENTO
 # =====================================================================
 
 def build_raster_graph(obstacles_grid, elevation_grid, connectivity):
@@ -128,7 +145,7 @@ def build_raster_graph(obstacles_grid, elevation_grid, connectivity):
             nx_, ny_ = x + dx, y + dy
             if 0 <= nx_ < w and 0 <= ny_ < h and not obstacles_grid[ny_, nx_]:
                 ev = float(elevation_grid[ny_, nx_])
-                wind_base = weight_func((x, y), (nx_, ny_), w, h)
+                wind_base = get_wind_cost((x, y), (nx_, ny_), w, h)
                 coste_total = wind_base + max(0.0, ev - eu) * CLIMB_PENALTY + max(0.0, (eu + ev) / 2 - elev_mean) * ELEV_PENALTY
                 g2.add_edge((x, y), (nx_, ny_), weight=coste_total)
     return g2
@@ -186,23 +203,23 @@ def smooth_route(route, num_points=500, smoothing=2.0):
     except Exception:
         return route
 
+
 # =====================================================================
 # FUNCIÓN PRINCIPAL DEL MOTOR (LA QUE LLAMA MAIN.PY)
 # =====================================================================
 
-def procesar_ciudad(city_key, conf):
-    """Coordina todo el procesamiento geoespacial, cálculo y renderizado de una ciudad."""
-    print(f"\n🚀 Iniciando procesamiento para: {conf['label']}")
+def process_city(city_id, conf):
+    """Ejecuta el flujo completo para una ciudad: carga de datos, 
+    búsqueda de ruta óptima y generación de archivos de salida."""
+    print("\n========================================")
+    print(f" Iniciando procesamiento para: {conf['label']}")
+    print("========================================")
     
-    if rasterio is None:
-        print("Error: Rasterio no está instalado. Ejecuta 'pip install rasterio'.")
-        return
-
     # Archivos de salida en la carpeta /resultados
-    output_png = OUTPUT_DIR / f"ruta_{city_key}.png"
-    output_gif = OUTPUT_DIR / f"animacion_{city_key}.gif"
+    output_png = OUTPUT_DIR / f"ruta_{city_id}.png"
+    output_gif = OUTPUT_DIR / f"animacion_{city_id}.gif"
 
-    # 1. Cargar rasters
+    # Cargar rasters
     print("  -> Cargando mapas TIF de altitud y población...")
     with rasterio.open(conf["elevation_raster"]) as ds_elev:
         elev_crs = ds_elev.crs
@@ -213,40 +230,40 @@ def procesar_ciudad(city_key, conf):
     obs_arr, _, _ = load_raster_as_grid(conf["obstacle_raster"], NX_CELLS, NY_CELLS, fallback_crs=elev_crs)
     obs_arr = np.flipud(obs_arr)
 
-    # 2. Rejilla de obstáculos basada en la población
+    # Rejilla de obstáculos basada en la población
     obstacles_grid = (obs_arr > POP_THRESHOLD).astype(np.uint8)
 
-    # 3. Ubicar puntos de inicio y fin reales en la matriz
+    # Ubicar puntos de inicio y fin reales en la matriz
     start_lat, start_lon = conf["start_latlon"]
     end_lat, end_lon = conf["end_latlon"]
     
-    start = raster_latlon_to_grid(start_lat, start_lon, elev_trans, elev_crs, NY_CELLS)
-    end = raster_latlon_to_grid(end_lat, end_lon, elev_trans, elev_crs, NY_CELLS)
+    start = latlon_to_grid(start_lat, start_lon, elev_trans, elev_crs, NY_CELLS)
+    end = latlon_to_grid(end_lat, end_lon, elev_trans, elev_crs, NY_CELLS)
 
     # Forzar que inicio y fin sean transitables
     for x, y in (start, end):
         if 0 <= x < NX_CELLS and 0 <= y < NY_CELLS:
             obstacles_grid[y, x] = 0
 
-    # 4. Construir el Grafo
+    # Construir el Grafo
     print("  -> Construyendo red de navegación y evaluando vientos...")
     G = build_raster_graph(obstacles_grid, elev_arr, CONNECTIVITY)
     start_u, end_u, _ = reconcile_start_end_to_connected_component(G, start, end)
 
-    # 5. Calcular Ruta
-    print("  -> Calculando la ruta óptima esquivando población y montañas...")
+    # Calcular Ruta
+    print("  -> Calculando la ruta óptima esquivando población y desniveles...")
     try:
         path = nx.shortest_path(G, start_u, end_u, weight="weight")
     except nx.NetworkXNoPath:
-        print("  ❌ Imposible encontrar una ruta hasta el destino.")
+        print("  Imposible encontrar una ruta hasta el destino.")
         return
 
     inter = select_waypoints_along_path(path, conf["waypoint_count"])
     full_route = build_route_with_tsp(G, [start_u] + inter + [end_u])
     smooth = smooth_route(full_route)
 
-    # 6. Renderizar Imagen PNG
-    print("  -> Generando visualizaciones...")
+    # Renderizar Imagen PNG
+    print("  -> Generando visualizaciones del vuelo...")
     fig, ax = plt.subplots(figsize=(10, 6))
     ax.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
     
@@ -271,9 +288,9 @@ def procesar_ciudad(city_key, conf):
     fig.savefig(output_png, dpi=150)
     plt.close(fig)
 
-    # 7. Renderizar GIF Animado
+    # Renderizar GIF Animado
     if SAVE_ANIMATIONS and (smooth or full_route):
-        print("  -> Compilando GIF animado del vuelo...")
+        print("  -> Generando GIF animado del vuelo...")
         anim_path = smooth or full_route
         fig_a, ax_a = plt.subplots(figsize=(10, 6))
         ax_a.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
@@ -281,7 +298,11 @@ def procesar_ciudad(city_key, conf):
         
         ax_a.scatter([start_u[0]], [start_u[1]], c="green", s=120, marker="*", label="Inicio")
         ax_a.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
-        
+
+        if inter:
+            wx, wy = zip(*inter)
+            ax_a.scatter(wx, wy, c="blue", s=50, marker="o", label="Puntos Intermedios")
+
         line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Trayectoria de Dron")
         dot_a, = ax_a.plot([], [], "ro", markersize=8, zorder=7)
         ax_a.legend()
@@ -305,7 +326,9 @@ def procesar_ciudad(city_key, conf):
         try:
             ani.save(output_gif, writer=PillowWriter(fps=20))
         except Exception as e:
-            print(f"  ❌ Error al guardar el GIF: {e}")
+            print(f"  Error al guardar el GIF: {e}")
         plt.close(fig_a)
 
-    print(f"✅ {conf['label']} finalizado con éxito.")
+    print("========================================")
+    print(f" {conf['label']} finalizado con éxito.")
+    print("========================================")

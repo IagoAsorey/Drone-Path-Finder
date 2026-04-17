@@ -1,0 +1,35 @@
+# --- RESULTADOS DEL SIMULADOR ---
+# Ignora todas las imágenes, GIFs y textos generados en la carpeta resultados
+resultados/
+
+# --- PYTHON ---
+# Archivos compilados de Python (no son necesarios para otros usuarios)
+__pycache__/
+*.py[cod]
+*$py.class
+
+# --- ENTORNOS VIRTUALES ---
+# Si usas un entorno virtual (venv), no se debe subir al repositorio
+venv/
+.venv/
+env/
+bin/
+lib/
+develop-eggs/
+dist/
+build/
+
+# --- ARCHIVOS DEL SISTEMA ---
+# Archivos basura que crean Windows o macOS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# --- IDEs Y EDITORES ---
+# Configuraciones locales de Visual Studio Code o PyCharm
+.vscode/
+.idea/
+
+# --- LOGS ---
+# Archivos de registro de errores
+*.log
