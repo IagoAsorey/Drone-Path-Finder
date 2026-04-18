@@ -19,8 +19,8 @@ except ImportError:
 try:
     from scipy.interpolate import splev, splprep
 except ImportError:
-    splprep = None
     splev = None
+    splprep = None
 
 # Importaciones locales
 from config import (
@@ -46,11 +46,11 @@ def calculate_wind_field(i, j, nx, ny):
     wy = 0.8 * dx + 0.2 * (-dy)
 
     norm = np.hypot(wx, wy)
-    if norm > 1e-5:
-        wx = (wx / norm) * WIND_FORCE
-        wy = (wy / norm) * WIND_FORCE
 
-    return np.array([wx, wy])
+    wx = np.where(norm > 1e-5, wx / norm, 0)
+    wy = np.where(norm > 1e-5, wy / norm, 0)
+
+    return wx, wy
 
 def get_wind_cost(u, v, nx, ny):
     """Calcula el coste energético adicional debido al viento.
@@ -258,8 +258,8 @@ def process_city(city_id, conf):
         print("  Imposible encontrar una ruta hasta el destino.")
         return
 
-    inter = select_waypoints_along_path(path, conf["waypoint_count"])
-    full_route = build_route_with_tsp(G, [start_u] + inter + [end_u])
+    waypoints = select_waypoints_along_path(path, conf["waypoint_count"])
+    full_route = build_route_with_tsp(G, [start_u] + waypoints + [end_u])
     smooth = smooth_route(full_route)
 
     # Renderizar Imagen PNG
@@ -269,6 +269,15 @@ def process_city(city_id, conf):
     
     obs_y, obs_x = np.where(obstacles_grid)
     ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población (Obstáculo)")
+
+    # ---> INICIO DEL CÓDIGO DEL VIENTO VISUAL <---
+    # Creamos una malla (grid) para representar las flechas del viento
+    y_grid, x_grid = np.mgrid[0:NY_CELLS, 0:NX_CELLS]
+    u_wind, v_wind = calculate_wind_field(x_grid, y_grid, NX_CELLS, NY_CELLS)
+    
+    # Dibujamos las flechas (quiver plot)
+    ax.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
+    # ---> FIN DEL CÓDIGO DEL VIENTO VISUAL <---
     
     if full_route:
         px, py = zip(*full_route)
@@ -276,8 +285,8 @@ def process_city(city_id, conf):
     if smooth:
         sx, sy = zip(*smooth)
         ax.plot(sx, sy, c="red", lw=2.5, label="Ruta Suavizada")
-    if inter:
-        wx, wy = zip(*inter)
+    if waypoints:
+        wx, wy = zip(*waypoints)
         ax.scatter(wx, wy, c="blue", s=50, marker="o", label="Puntos Intermedios")
         
     ax.scatter([start_u[0]], [start_u[1]], c="green", s=120, marker="*", label="Inicio")
@@ -289,7 +298,7 @@ def process_city(city_id, conf):
     plt.close(fig)
 
     # Renderizar GIF Animado
-    if SAVE_ANIMATIONS and (smooth or full_route):
+    if SAVE_ANIMATIONS:
         print("  -> Generando GIF animado del vuelo...")
         anim_path = smooth or full_route
         fig_a, ax_a = plt.subplots(figsize=(10, 6))
@@ -299,9 +308,8 @@ def process_city(city_id, conf):
         ax_a.scatter([start_u[0]], [start_u[1]], c="green", s=120, marker="*", label="Inicio")
         ax_a.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
 
-        if inter:
-            wx, wy = zip(*inter)
-            ax_a.scatter(wx, wy, c="blue", s=50, marker="o", label="Puntos Intermedios")
+        # Dibujamos las flechas del viento en la animación también
+        Q = ax_a.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
 
         line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Trayectoria de Dron")
         dot_a, = ax_a.plot([], [], "ro", markersize=8, zorder=7)
@@ -319,7 +327,26 @@ def process_city(city_id, conf):
             p = anim_path[min(f, len(anim_path) - 1)]
             line_a.set_data(sx_a, sy_a)
             dot_a.set_data([p[0]], [p[1]])
-            return line_a, dot_a
+            
+            cx = NX_CELLS / 2.0
+            cy = NY_CELLS / 2.0
+
+            angle = f * 0.01 
+            cos_a = np.cos(angle)
+            sin_a = np.sin(angle)
+
+            dx = x_grid - cx
+            dy = y_grid - cy
+            x_rot = cx + (dx * cos_a - dy * sin_a)
+            y_rot = cy + (dx * sin_a + dy * cos_a)
+
+            u_rot = u_wind * cos_a - v_wind * sin_a
+            v_rot = u_wind * sin_a + v_wind * cos_a
+
+            Q.set_offsets(np.column_stack([x_rot.ravel(), y_rot.ravel()]))
+            Q.set_UVC(u_rot, v_rot)
+
+            return line_a, dot_a, Q
 
         ani = FuncAnimation(fig_a, update, frames=len(anim_path), init_func=init, blit=True, interval=20)
         
