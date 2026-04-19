@@ -4,18 +4,16 @@ Gestiona la interfaz interactiva por consola y el flujo de ejecución.
 """
 
 from config import CITY_CONFIG
-from funciones import process_city
+from funciones import simulate_city_flight
 
 
-def choose_city_interactively(remaining_cities):
+def choose_city(remaining_cities):
     """Muestra un menú interactivo y captura la selección del usuario."""
     print("\n  0) Salir")
-
     # Mostramos las opciones enumeradas basadas en la configuración
     for i, c in enumerate(remaining_cities):
         label = CITY_CONFIG[c]["label"]
         print(f"  {i+1}) {label}")
-
     print("  T) Todas:")
 
     while True:
@@ -50,7 +48,7 @@ def main():
 
     # Bucle principal que se ejecuta mientras queden ciudades
     while pending_cities:
-        city_id = choose_city_interactively(pending_cities)
+        city_id = choose_city(pending_cities)
         
         # Finaliza la ejecución del programa si el usuario decide salir
         if city_id == "EXIT_SIGNAL":
@@ -61,12 +59,12 @@ def main():
         if city_id == "ALL_CITIES":
             print("\nProcesando todas las ciudades restantes...")
             for c in pending_cities:
-                process_city(c, CITY_CONFIG[c])
+                simulate_city_flight(c, CITY_CONFIG[c])
             pending_cities.clear()
             continue
 
         # Si eligió solo una ciudad, la procesamos y la quitamos de la lista
-        process_city(city_id, CITY_CONFIG[city_id])
+        simulate_city_flight(city_id, CITY_CONFIG[city_id])
         pending_cities.remove(city_id)
 
     print("\nTodas las ciudades han sido procesadas con éxito. Revisa la carpeta 'resultados/'.")
