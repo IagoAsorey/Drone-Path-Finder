@@ -26,7 +26,8 @@ except ImportError:
 from config import (
     OUTPUT_DIR, CONNECTIVITY, NX_CELLS, NY_CELLS,
     CLIMB_PENALTY, ELEV_PENALTY, POP_THRESHOLD, SAVE_ANIMATIONS,
-    WIND_FORCE, WIND_TYPE, WIND_SPIN_DIR, WIND_VECTOR
+    WIND_FORCE, WIND_TYPE, WIND_SPIN_DIR, WIND_VECTOR,
+    EMERGY_LANDING_MAX_DIST, EMERGY_LANDING_MAX_SLOPE, EMERGY_LANDING_MAX_POP,
 )
 
 # =====================================================================
@@ -49,6 +50,36 @@ def gen_wind_field(i, j, nx, ny):
     wx = np.where(norm > 1e-5, wx / norm, 0)
     wy = np.where(norm > 1e-5, wy / norm, 0)
     return wx, wy
+
+def find_emergency_landing_zones(route, elev_arr, obs_arr):
+    """Busca zonas de aterrizaje de emergencia cerca de la ruta planificada."""
+    ny, nx = elev_arr.shape
+    landing_zones = []
+    checked = set()
+    # Recorremos cada punto de la ruta
+    for rx_float, ry_float in route:
+        rx, ry = int(round(rx_float)), int(round(ry_float))
+        # Buscamos en un "cuadrado" de tamaño max_dist alrededor del dron
+        for dy in range(-EMERGY_LANDING_MAX_DIST, EMERGY_LANDING_MAX_DIST + 1):
+            for dx in range(-EMERGY_LANDING_MAX_DIST, EMERGY_LANDING_MAX_DIST + 1):
+                x, y = rx + dx, ry + dy
+                if (x, y) in checked:
+                    continue
+                checked.add((x, y))
+                # Si está dentro del mapa
+                if 0 <= x < nx and 0 <= y < ny:
+                    # Población estrictamente igual a 0
+                    if obs_arr[y, x] > EMERGY_LANDING_MAX_POP:
+                        continue
+                    # Terreno más o menos plano
+                    local_elevs = []
+                    for ny_n in range(max(0, y-1), min(ny, y+2)):
+                        for nx_n in range(max(0, x-1), min(nx, x+2)):
+                            local_elevs.append(elev_arr[ny_n, nx_n])
+                    # Si la diferencia entre el punto más alto y el más bajo de ese 3x3 es aceptable:
+                    if max(local_elevs) - min(local_elevs) <= EMERGY_LANDING_MAX_SLOPE:
+                        landing_zones.append((x, y))
+    return landing_zones
 
 
 # =====================================================================
@@ -246,14 +277,22 @@ def simulate_city_flight(city_id, conf):
         for p1, p2 in conf["no_fly_zones"]:
             x1, y1 = gps_to_grid(p1[0], p1[1], elev_trans, NY_CELLS)
             x2, y2 = gps_to_grid(p2[0], p2[1], elev_trans, NY_CELLS)
-            min_x, max_x = min(x1, x2), max(x1, x2)
-            min_y, max_y = min(y1, y2), max(y1, y2)
-            for nx_nf in range(min_x, max_x + 1):
-                for ny_nf in range(min_y, max_y + 1):
-                    if 0 <= nx_nf < NX_CELLS and 0 <= ny_nf < NY_CELLS:
-                        obstacles_grid[ny_nf, nx_nf] = 1 # Convertir en muro total
-                        no_fly_x.append(nx_nf)
-                        no_fly_y.append(ny_nf)
+            num_steps = int(max(abs(x2 - x1), abs(y2 - y1))) + 1
+            x_vals = np.linspace(x1, x2, num_steps).round().astype(int)
+            y_vals = np.linspace(y1, y2, num_steps).round().astype(int)
+            grosor = 0
+            for px, py in zip(x_vals, y_vals):
+                for dy in range(-grosor, grosor + 1):
+                    for dx in range(-grosor, grosor + 1):
+                        nx_nf = px + dx
+                        ny_nf = py + dy
+                        # Verificamos que caiga dentro del mapa
+                        if 0 <= nx_nf < NX_CELLS and 0 <= ny_nf < NY_CELLS:
+                            # Comprobamos si no está marcado ya (evita pintar el mismo punto varias veces)
+                            if obstacles_grid[ny_nf, nx_nf] != 1:
+                                obstacles_grid[ny_nf, nx_nf] = 1 # Convertir en muro total
+                                no_fly_x.append(nx_nf)
+                                no_fly_y.append(ny_nf)
 
     # Calculo de ruta
     print("  -> Construyendo red de navegación y evaluando vientos...")
@@ -269,9 +308,13 @@ def simulate_city_flight(city_id, conf):
     waypoints = sample_waypoints(path, conf["waypoint_count"])
     full_route = connect_waypoints(G, [start_u] + waypoints + [end_u])
     smooth = smooth_path(full_route)
-    # Pre-calcular malla de viento para las visualizaciones (PNG y GIF)
+    # Pre-calcular malla de viento
     y_grid, x_grid = np.mgrid[0:NY_CELLS, 0:NX_CELLS]
     u_wind, v_wind = gen_wind_field(x_grid, y_grid, NX_CELLS, NY_CELLS)
+    # Buscando zonas de aterrizaje de emergencia
+    anim_path = smooth or full_route
+    print("  -> Buscando zonas de aterrizaje de emergencia...")
+    landing_zones = find_emergency_landing_zones(anim_path, elev_arr, obs_arr)
 
     # Renderizar Imagen PNG
     print("  -> Generando visualizaciones del vuelo...")
@@ -284,18 +327,21 @@ def simulate_city_flight(city_id, conf):
     ax.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
     ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
     # Marcadores de inicio y fin
-    ax.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Inicio")
-    ax.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
+    ax.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Aeropuerto")
+    ax.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Hospital")
     # Capas de ruta, puntos y dron
     if waypoints:
         wx, wy = zip(*waypoints)
         ax.scatter(wx, wy, c="orange", s=50, marker="o", label="Puntos Interm.")
+    if no_fly_x:
+        ax.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zonas de Exclusión", zorder=4)
+    # Pintamos las zonas de emergencia con triángulos de color cian
+    if landing_zones:
+        lz_x, lz_y = zip(*landing_zones)
+        ax.scatter(lz_x, lz_y, c="green", s=35, marker="s", label="Zonas de Emergencia", zorder=3)
     if smooth:
         sx, sy = zip(*smooth)
         ax.plot(sx, sy, c="red", lw=2.5, label="Ruta")
-    if no_fly_x:
-        ax.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zona Exclusión", zorder=4)
-        ax.plot(sx, sy, c="red", lw=2.5, label="Zonas prohibidas")
     # Detalles finales del gráfico
     ax.legend(loc="lower right")
     ax.set_title(f"Ruta de Vuelo - {conf['label']}")
@@ -312,14 +358,16 @@ def simulate_city_flight(city_id, conf):
         cbar_a = fig_a.colorbar(im_a, ax=ax_a, shrink=0.8)
         cbar_a.set_label('Altitud (m)')
         ax_a.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
-        ax_a.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Inicio")
-        ax_a.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
+        ax_a.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Aeropuerto")
+        ax_a.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Hospital")
         if waypoints:
             wx, wy = zip(*waypoints)
             ax_a.scatter(wx, wy, c="orange", s=50, marker="o", label="Puntos Interm.")
         if no_fly_x:
-            ax_a.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zona Exclusión", zorder=4)
-            ax_a.plot(sx, sy, c="red", lw=2.5, label="Zonas prohibidas")
+            ax_a.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zonas de Exclusión", zorder=4)
+        if landing_zones:
+            lz_x, lz_y = zip(*landing_zones)
+            ax_a.scatter(lz_x, lz_y, c="green", s=30, marker="s", label="Zonas de Emergencia", zorder=3)
         ax_a.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
         # Elementos dinámicos
         line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Ruta")
