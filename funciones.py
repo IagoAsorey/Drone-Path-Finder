@@ -240,6 +240,21 @@ def simulate_city_flight(city_id, conf):
         if 0 <= x < NX_CELLS and 0 <= y < NY_CELLS:
             obstacles_grid[y, x] = 0
 
+    # Zonas de exclusión aérea (no-fly zones)
+    no_fly_x, no_fly_y = [], []
+    if "no_fly_zones" in conf:
+        for p1, p2 in conf["no_fly_zones"]:
+            x1, y1 = gps_to_grid(p1[0], p1[1], elev_trans, NY_CELLS)
+            x2, y2 = gps_to_grid(p2[0], p2[1], elev_trans, NY_CELLS)
+            min_x, max_x = min(x1, x2), max(x1, x2)
+            min_y, max_y = min(y1, y2), max(y1, y2)
+            for nx_nf in range(min_x, max_x + 1):
+                for ny_nf in range(min_y, max_y + 1):
+                    if 0 <= nx_nf < NX_CELLS and 0 <= ny_nf < NY_CELLS:
+                        obstacles_grid[ny_nf, nx_nf] = 1 # Convertir en muro total
+                        no_fly_x.append(nx_nf)
+                        no_fly_y.append(ny_nf)
+
     # Calculo de ruta
     print("  -> Construyendo red de navegación y evaluando vientos...")
     G = build_nav_graph(obstacles_grid, elev_arr, CONNECTIVITY)
@@ -266,8 +281,8 @@ def simulate_city_flight(city_id, conf):
     cbar = fig.colorbar(im, ax=ax, shrink=0.8)
     cbar.set_label('Altitud (m)')
     obs_y, obs_x = np.where(obstacles_grid)
-    ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
     ax.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
+    ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
     # Marcadores de inicio y fin
     ax.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Inicio")
     ax.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
@@ -278,6 +293,9 @@ def simulate_city_flight(city_id, conf):
     if smooth:
         sx, sy = zip(*smooth)
         ax.plot(sx, sy, c="red", lw=2.5, label="Ruta")
+    if no_fly_x:
+        ax.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zona Exclusión", zorder=4)
+        ax.plot(sx, sy, c="red", lw=2.5, label="Zonas prohibidas")
     # Detalles finales del gráfico
     ax.legend(loc="lower right")
     ax.set_title(f"Ruta de Vuelo - {conf['label']}")
@@ -299,6 +317,9 @@ def simulate_city_flight(city_id, conf):
         if waypoints:
             wx, wy = zip(*waypoints)
             ax_a.scatter(wx, wy, c="orange", s=50, marker="o", label="Puntos Interm.")
+        if no_fly_x:
+            ax_a.scatter(no_fly_x, no_fly_y, c="red", s=35, marker="s", label="Zona Exclusión", zorder=4)
+            ax_a.plot(sx, sy, c="red", lw=2.5, label="Zonas prohibidas")
         ax_a.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
         # Elementos dinámicos
         line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Ruta")
