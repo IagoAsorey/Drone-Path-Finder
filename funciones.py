@@ -24,8 +24,9 @@ except ImportError:
 
 # Importaciones locales
 from config import (
-    OUTPUT_DIR, CONNECTIVITY, NX_CELLS, NY_CELLS, CLIMB_PENALTY,
-    ELEV_PENALTY, POP_THRESHOLD, WIND_FORCE, SAVE_ANIMATIONS
+    OUTPUT_DIR, CONNECTIVITY, NX_CELLS, NY_CELLS,
+    CLIMB_PENALTY, ELEV_PENALTY, POP_THRESHOLD, SAVE_ANIMATIONS,
+    WIND_FORCE, WIND_TYPE, WIND_SPIN_DIR, WIND_VECTOR
 )
 
 # =====================================================================
@@ -37,9 +38,13 @@ def _calc_sq_dist(a, bounds):
     return (a[0] - bounds[0]) ** 2 + (a[1] - bounds[1]) ** 2
 
 def gen_wind_field(i, j, nx, ny):
-    """Simula un campo de viento en espiral y devuelve los componentes (wx, wy) para una celda dada."""
-    wx = 0.8 * (-(j-(ny/2.0))) + 0.2 * (-(i-(nx/2.0)))
-    wy = 0.8 * (i-(nx/2.0)) + 0.2 * (-(j-(ny/2.0)))
+    """Simula el campo de viento y devuelve los componentes (wx, wy) para una celda dada."""
+    if WIND_TYPE == "uniforme":
+        wx = np.full_like(i, WIND_VECTOR[0], dtype=float)
+        wy = np.full_like(j, WIND_VECTOR[1], dtype=float)
+    else:  # Circular
+        wx = 0.8 * ((-j+(ny/2.0)) * WIND_SPIN_DIR) + 0.2 * ((-i+(nx/2.0)))
+        wy = 0.8 * ((i-(nx/2.0)) * WIND_SPIN_DIR) + 0.2 * ((-j+(ny/2.0)))
     norm = np.hypot(wx, wy)
     wx = np.where(norm > 1e-5, wx / norm, 0)
     wy = np.where(norm > 1e-5, wy / norm, 0)

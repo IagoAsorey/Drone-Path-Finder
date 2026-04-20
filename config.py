@@ -23,8 +23,11 @@ ELEV_PENALTY = 0.005    # Penalización por cada metro de elevación
 POP_THRESHOLD = 20      # Umbral de población para considerar una celda como obstáculo
 
 WIND_FORCE = 1.0        # Constante de fuerza del viento
+WIND_TYPE = "uniforme"  # Tipo de viento: "circular" o "uniforme"
+WIND_SPIN_DIR = -1      # Viento circular: 1 para giro Antihorario, -1 para giro Horario
+WIND_VECTOR = (1, 1)    # Viento uniforme: dirección (X,Y). Ej: (1,0) es viento hacia el este
 
-SAVE_ANIMATIONS = True  # Guardar animaciones 
+SAVE_ANIMATIONS = False  # Guardar animaciones 
 
 # Configuración de ciudades 
 CITY_CONFIG = {
