@@ -14,15 +14,15 @@ def resource_path(filename):
     return BASE_DIR / filename
 
 # Parametros globales
-CONNECTIVITY = 4    # 4 para movimientos ortogonales, 8 para incluir diagonales
-NX_CELLS = 45       # Número de celdas en el eje X (ancho)
-NY_CELLS = 30       # Número de celdas en el eje Y (alto)
+CONNECTIVITY = 4        # 4 para movimientos ortogonales, 8 para incluir diagonales
+NX_CELLS = 45           # Número de celdas en el eje X (ancho)
+NY_CELLS = 30           # Número de celdas en el eje Y (alto)
 
 CLIMB_PENALTY = 0.5     # Penalización por cada metro de ascenso
 ELEV_PENALTY = 0.005    # Penalización por cada metro de elevación
 POP_THRESHOLD = 20      # Umbral de población para considerar una celda como obstáculo
 
-WIND_FORCE = 3.0    # Constante de fuerza del viento
+WIND_FORCE = 1.0        # Constante de fuerza del viento
 
 SAVE_ANIMATIONS = True  # Guardar animaciones 
 

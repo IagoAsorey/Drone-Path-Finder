@@ -54,44 +54,46 @@ def load_raster_grid(path, width, height, fallback_crs=None):
     """Carga un TIF, lo redimensiona y asegura que tenga un sistema de coordenadas."""
     if rasterio is None:
         raise ImportError("Se requiere 'rasterio' para procesar mapas TIF.")
-    
+    dst_crs = "EPSG:4326"
+    # Extraer datos crudos rápidamente y cerrar el archivo
     with rasterio.open(path) as ds:
-        arr, transform, crs=ds.read(1), ds.transform, ds.crs
-
-        if crs is None and fallback_crs is not None:
-            crs = fallback_crs
-            print(f"Aviso: {path} sin CRS; usando respaldo {crs}")
-
-        dst_crs = "EPSG:4326"
-        crs_str = crs if isinstance(crs, str) else (crs.to_string() if crs is not None else None)
-        
-        needs_resize = arr.shape != (height, width)
-        needs_reproject = crs_str is not None and crs_str != dst_crs
-
-        if needs_resize or needs_reproject:
-            bounds = rio_transform(
-                crs, dst_crs,
-                [ds.bounds.left, ds.bounds.right],
-                [ds.bounds.bottom, ds.bounds.top]
-            )
-
-            dst = np.zeros((height, width), dtype=arr.dtype)
-            dst_transform = from_bounds(
-                bounds[0][0], bounds[1][0],
-                bounds[0][1], bounds[1][1],
-                width, height
-            )
-            
-            reproject(
-                arr, dst,
-                src_transform=transform, src_crs=crs,
-                dst_transform=dst_transform, dst_crs=dst_crs,
-                resampling=Resampling.nearest,
-            )
-            arr, transform, crs = dst, dst_transform, dst_crs
-        if crs is None:
-            crs = dst_crs
-        return arr, transform, crs
+        arr = ds.read(1)
+        transform = ds.transform
+        src_crs = ds.crs
+        src_bounds = ds.bounds
+    # Resolver el CRS original
+    if src_crs is None:
+        src_crs = fallback_crs
+        if src_crs is not None:
+            print(f"  Aviso: {path} sin CRS; usando respaldo {src_crs}")
+    src_crs_str = src_crs if isinstance(src_crs, str) else (src_crs.to_string() if src_crs is not None else None)
+    # Evaluar y aplicar transformaciones (redimensionado/reproyección)
+    needs_resize = arr.shape != (height, width)
+    needs_reproject = src_crs_str is not None and src_crs_str != dst_crs
+    if needs_resize or needs_reproject:
+        # Calculamos nuevos límites y malla
+        bounds = rio_transform(
+            src_crs, dst_crs,
+            [src_bounds.left, src_bounds.right],
+            [src_bounds.bottom, src_bounds.top]
+        )
+        dst_transform = from_bounds(
+            bounds[0][0], bounds[1][0],
+            bounds[0][1], bounds[1][1],
+            width, height
+        )    
+        dst_arr = np.zeros((height, width), dtype=arr.dtype)
+        # Reproyecta
+        reproject(
+            source=arr, destination=dst_arr,
+            src_transform=transform, src_crs=src_crs,
+            dst_transform=dst_transform, dst_crs=dst_crs,
+            resampling=Resampling.nearest,
+        )
+        return dst_arr, dst_transform, dst_crs
+    # Si no requirió cambios, garantizamos que devuelve la estructura esperada
+    final_crs = src_crs if src_crs is not None else dst_crs
+    return arr, transform, final_crs
 
 def gps_to_grid(lat, lon, transform, ny):
     """Convierte coordenadas GPS a índices de la cuadrícula (col, fila)."""
@@ -106,38 +108,38 @@ def gps_to_grid(lat, lon, transform, ny):
 def build_nav_graph(obstacles_grid, elevation_grid, connectivity):
     """Construye el grafo aplicando las penalizaciones por subir cuestas (altitud)."""
     h, w = obstacles_grid.shape
+    # Configura direcciones de movimiento
     dirs = [(1, 0), (-1, 0), (0, 1), (0, -1)]
     if connectivity == 8:
         dirs += [(1, 1), (1, -1), (-1, 1), (-1, -1)]
-
-    elev_mean = np.mean(elevation_grid)
-    g2 = nx.DiGraph()
-    g2.add_nodes_from((x, y) for y in range(h) for x in range(w) if not obstacles_grid[y, x])
-
-    # Calculamos todo el campo de viento de la ciudad en 0.01 segundos
+    # Precalcula variables globales para el coste de viento y altitud   
     y_grid, x_grid = np.mgrid[0:h, 0:w]
     u_wind, v_wind = gen_wind_field(x_grid, y_grid, w, h)
-    
+    elev_mean = np.mean(elevation_grid)
+    # Inicializa el grafo y agrega nodos transitables
+    g2 = nx.DiGraph()
+    g2.add_nodes_from((x, y) for y in range(h) for x in range(w) if not obstacles_grid[y, x])
+    # Construye las conexiones evaluando costes
     for x, y in g2.nodes:
         eu = float(elevation_grid[y, x])
-
         wx = u_wind[y, x]
         wy = v_wind[y, x]
-
         for dx, dy in dirs:
             nx_, ny_ = x + dx, y + dy
+            # Verificar si el vecino está dentro del mapa y no es un obstáculo
             if 0 <= nx_ < w and 0 <= ny_ < h and not obstacles_grid[ny_, nx_]:
                 ev = float(elevation_grid[ny_, nx_])
-
+                # Coste del viento
                 dist_base = np.hypot(dx, dy)
                 dir_x = dx / dist_base
                 dir_y = dy / dist_base
-
                 wind_along = wx * dir_x + wy * dir_y
                 wind_cost = dist_base * np.exp(-WIND_FORCE * wind_along)
-
-                coste_total = wind_cost + max(0.0, ev - eu) * CLIMB_PENALTY + max(0.0, (eu + ev) / 2 - elev_mean) * ELEV_PENALTY
-
+                # Coste de altitud
+                climb_cost = max(0.0, ev - eu) * CLIMB_PENALTY
+                alt_cost = max(0.0, (eu + ev) / 2 - elev_mean) * ELEV_PENALTY
+                # Coste total
+                coste_total = dist_base + wind_cost + climb_cost + alt_cost
                 g2.add_edge((x, y), (nx_, ny_), weight=coste_total)
     return g2
 
@@ -147,7 +149,7 @@ def snap_to_valid_nodes(graph, start, end):
         raise ValueError("La grilla no contiene celdas transitables")
     if start in graph and end in graph and nx.has_path(graph, start, end):
         return start, end, False
-
+    # Si alguno de los puntos no es válido, buscamos el nodo más cercano en cada componente conexa
     comps = list(nx.connected_components(graph.to_undirected()))
     nearest = lambda nodes, ref: min(nodes, key=lambda n: _calc_sq_dist(n, ref))
     pairs = [(nearest(c, start), nearest(c, end)) for c in comps]
@@ -183,7 +185,7 @@ def smooth_path(route, num_points=500, smoothing=2.0):
             pts.append(p)
     if len(pts) < 4:
         return route
-
+    # Aseguramos que el primer y último punto sean exactamente los mismos
     try:
         xs, ys = zip(*pts)
         tck, _ = splprep([xs, ys], s=smoothing, k=3)
@@ -206,85 +208,74 @@ def simulate_city_flight(city_id, conf):
     print(f" Iniciando procesamiento para: {conf['label']}")
     print("========================================")
     
+    # Configuración de archivos 
     # Archivos de salida en la carpeta /resultados
     output_png = OUTPUT_DIR / f"ruta_{city_id}.png"
     output_gif = OUTPUT_DIR / f"animacion_{city_id}.gif"
 
-    # Cargar rasters
+    # Carga de mapas
     print("  -> Cargando mapas TIF de altitud y población...")
+    # Altitud
     with rasterio.open(conf["elevation_raster"]) as ds_elev:
         elev_crs = ds_elev.crs
-
     elev_arr, elev_trans, elev_crs = load_raster_grid(conf["elevation_raster"], NX_CELLS, NY_CELLS)
     elev_arr = np.flipud(elev_arr)
-
+    # Obstaculos, población
     obs_arr, _, _ = load_raster_grid(conf["obstacle_raster"], NX_CELLS, NY_CELLS, fallback_crs=elev_crs)
     obs_arr = np.flipud(obs_arr)
-
-    # Rejilla de obstáculos basada en la población
     obstacles_grid = (obs_arr > POP_THRESHOLD).astype(np.uint8)
 
-    # Ubicar puntos de inicio y fin reales en la matriz
+    # Conversión de coordenadas GPS a matriz
     start_lat, start_lon = conf["start_latlon"]
     end_lat, end_lon = conf["end_latlon"]
-    
     start = gps_to_grid(start_lat, start_lon, elev_trans, NY_CELLS)
     end = gps_to_grid(end_lat, end_lon, elev_trans, NY_CELLS)
-
     # Forzar que inicio y fin sean transitables
     for x, y in (start, end):
         if 0 <= x < NX_CELLS and 0 <= y < NY_CELLS:
             obstacles_grid[y, x] = 0
 
-    # Construir el Grafo
+    # Calculo de ruta
     print("  -> Construyendo red de navegación y evaluando vientos...")
     G = build_nav_graph(obstacles_grid, elev_arr, CONNECTIVITY)
     start_u, end_u, _ = snap_to_valid_nodes(G, start, end)
-
-    # Calcular Ruta
     print("  -> Calculando la ruta óptima esquivando población y desniveles...")
     try:
         path = nx.shortest_path(G, start_u, end_u, weight="weight")
     except nx.NetworkXNoPath:
         print("  Imposible encontrar una ruta hasta el destino.")
         return
-
+    # Muestrear, conectar y suavizar la trayectoria final
     waypoints = sample_waypoints(path, conf["waypoint_count"])
     full_route = connect_waypoints(G, [start_u] + waypoints + [end_u])
     smooth = smooth_path(full_route)
+    # Pre-calcular malla de viento para las visualizaciones (PNG y GIF)
+    y_grid, x_grid = np.mgrid[0:NY_CELLS, 0:NX_CELLS]
+    u_wind, v_wind = gen_wind_field(x_grid, y_grid, NX_CELLS, NY_CELLS)
 
     # Renderizar Imagen PNG
     print("  -> Generando visualizaciones del vuelo...")
     fig, ax = plt.subplots(figsize=(10, 6))
-    ax.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
-    
+    # Capas base: Terreno, Obstáculos y Viento
+    im = ax.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
+    cbar = fig.colorbar(im, ax=ax, shrink=0.8)
+    cbar.set_label('Altitud (m)')
     obs_y, obs_x = np.where(obstacles_grid)
-    ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población (Obstáculo)")
-
-    # ---> INICIO DEL CÓDIGO DEL VIENTO VISUAL <---
-    # Creamos una malla (grid) para representar las flechas del viento
-    y_grid, x_grid = np.mgrid[0:NY_CELLS, 0:NX_CELLS]
-    u_wind, v_wind = gen_wind_field(x_grid, y_grid, NX_CELLS, NY_CELLS)
-    
-    # Dibujamos las flechas (quiver plot)
+    ax.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
     ax.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
-    # ---> FIN DEL CÓDIGO DEL VIENTO VISUAL <---
-    
-    if full_route:
-        px, py = zip(*full_route)
-        ax.plot(px, py, c="orange", lw=1.0, alpha=0.4, label="Ruta en Red")
-    if smooth:
-        sx, sy = zip(*smooth)
-        ax.plot(sx, sy, c="red", lw=2.5, label="Ruta Suavizada")
+    # Marcadores de inicio y fin
+    ax.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Inicio")
+    ax.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
+    # Capas de ruta, puntos y dron
     if waypoints:
         wx, wy = zip(*waypoints)
-        ax.scatter(wx, wy, c="blue", s=50, marker="o", label="Puntos Intermedios")
-        
-    ax.scatter([start_u[0]], [start_u[1]], c="green", s=120, marker="*", label="Inicio")
-    ax.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
-    
-    ax.set_title(f"Ruta Optimizada - {conf['label']}")
-    ax.legend(loc="upper right")
+        ax.scatter(wx, wy, c="orange", s=50, marker="o", label="Puntos Interm.")
+    if smooth:
+        sx, sy = zip(*smooth)
+        ax.plot(sx, sy, c="red", lw=2.5, label="Ruta")
+    # Detalles finales del gráfico
+    ax.legend(loc="lower right")
+    ax.set_title(f"Ruta de Vuelo - {conf['label']}")
     fig.savefig(output_png, dpi=150)
     plt.close(fig)
 
@@ -292,42 +283,39 @@ def simulate_city_flight(city_id, conf):
     if SAVE_ANIMATIONS:
         print("  -> Generando GIF animado del vuelo...")
         anim_path = smooth or full_route
-
         fig_a, ax_a = plt.subplots(figsize=(10, 6))
-        ax_a.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
-        ax_a.scatter(obs_x, obs_y, c="black", s=25, marker="s")
-        
-        ax_a.scatter([start_u[0]], [start_u[1]], c="green", s=120, marker="*", label="Inicio")
+        # Fondo y marcadores estáticos
+        im_a = ax_a.imshow(elev_arr, origin="lower", cmap="terrain", alpha=0.7, extent=(-0.5, NX_CELLS - 0.5, -0.5, NY_CELLS - 0.5))
+        cbar_a = fig_a.colorbar(im_a, ax=ax_a, shrink=0.8)
+        cbar_a.set_label('Altitud (m)')
+        ax_a.scatter(obs_x, obs_y, c="black", s=25, marker="s", label="Población")
+        ax_a.scatter([start_u[0]], [start_u[1]], c="magenta", s=120, marker="*", label="Inicio")
         ax_a.scatter([end_u[0]], [end_u[1]], c="magenta", s=120, marker="X", label="Fin")
-
         if waypoints:
-                wx, wy = zip(*waypoints)
-                ax_a.scatter(wx, wy, c="blue", s=50, marker="o", label="Puntos Intermedios")
-
-        # Dibujamos las flechas del viento en la animación también
-        Q = ax_a.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
-
-        line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Trayectoria de Dron")
+            wx, wy = zip(*waypoints)
+            ax_a.scatter(wx, wy, c="orange", s=50, marker="o", label="Puntos Interm.")
+        ax_a.quiver(x_grid, y_grid, u_wind, v_wind, color='white', alpha=0.4, scale=30)
+        # Elementos dinámicos
+        line_a, = ax_a.plot([], [], c="red", lw=2.5, label="Ruta")
         dot_a, = ax_a.plot([], [], "ro", markersize=8, zorder=7)
-        ax_a.legend()
+        ax_a.legend(loc="lower right")
         ax_a.set_title(f"Simulación de Vuelo - {conf['label']}")
-        
         sx_a, sy_a = zip(*anim_path)
-
+        # Fuciones de animación
         def init():
+            """Inicializa los datos de la animación dejando la línea de ruta y el dron vacíos."""
             line_a.set_data([], [])
             dot_a.set_data([], [])
             return line_a, dot_a
-
         def update(f):
+            """Se ejecuta en cada frame, actualizando el dron y la línea de ruta."""
             p = anim_path[min(f, len(anim_path) - 1)]
             line_a.set_data(sx_a, sy_a)
             dot_a.set_data([p[0]], [p[1]])
-
             return line_a, dot_a
-
+        # Crear animación
         ani = FuncAnimation(fig_a, update, frames=len(anim_path), init_func=init, blit=True, interval=20)
-        
+        # Guardar animación
         try:
             ani.save(output_gif, writer=PillowWriter(fps=20))
         except Exception as e:
